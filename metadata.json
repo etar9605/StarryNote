@@ -1,5 +1,5 @@
 {
-  "name": "Notes Stary Sea",
-  "description": "A customizable sticky notes web application migrated from PyQt6, featuring checklists, rich formatting, note archiving, and draggable widget window controls.",
+  "name": "Starry Sea Notes",
+  "description": "Ghi chú dán (sticky note) cho Windows: checklist, ghim trên cùng, lưu trữ ghi chú, nền trong suốt.",
   "requestFramePermissions": []
 }

@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import {
   Archive,
-  CheckSquare,
   Copy,
   Download,
   Edit3,
@@ -46,6 +45,93 @@ type ResizeDirection =
   | 'bottom_left'
   | 'bottom_right';
 
+/** Desktop bridge exposed by preload.cjs (undefined when running in a normal browser). */
+interface StarryBridge {
+  setAlwaysOnTop: (flag: boolean) => void;
+  hideWindow: () => void;
+  quit: () => void;
+  getStartup: () => Promise<boolean>;
+  setStartup: (enabled: boolean) => Promise<boolean>;
+  onTrayAction: (callback: (action: string) => void) => () => void;
+  /** The OS window is the note itself: these move / resize it from the note's own handles. */
+  windowDragStart: () => void;
+  windowDragMove: (dx: number, dy: number) => void;
+  windowResizeMove: (edge: string, dx: number, dy: number) => void;
+}
+
+declare global {
+  interface Window {
+    starry?: StarryBridge;
+  }
+}
+
+const bridge: StarryBridge | undefined =
+  typeof window !== 'undefined' ? window.starry : undefined;
+
+/** Desktop app: the window *is* the note (frameless, transparent, sized to the note). */
+const IS_DESKTOP = Boolean(bridge);
+
+/** Approximate height of the right-click menu, used to keep it inside small windows. */
+const CONTEXT_MENU_HEIGHT = 500;
+
+/** Dialog backdrops cover only the note (not the transparent 10px frame around it) on desktop. */
+const OVERLAY_POS = IS_DESKTOP ? 'inset-[10px] rounded-[15px] overflow-hidden' : 'inset-0';
+
+/** On desktop the shadow must fit inside the 10px transparent frame, or it gets cut off. */
+const NOTE_SHADOW = IS_DESKTOP ? 'shadow-md' : 'shadow-2xl';
+
+// Storage keys keep their original (pre-rename) spelling on purpose: changing them would
+// make existing users' notes, pictures and archive disappear.
+const STORAGE = {
+  note: 'stary_sea_note_data',
+  images: 'stary_sea_note_images',
+  archive: 'stary_sea_note_archive',
+  ui: 'stary_sea_ui_state',
+};
+
+/** localStorage write that never throws (quota full, private mode…). */
+function safeSetItem(key: string, value: string): boolean {
+  try {
+    localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface UiState {
+  customStyle: CustomStyle;
+  pinned: boolean;
+  pos: { x: number; y: number };
+  size: { width: number; height: number };
+}
+
+function loadUiState(): Partial<UiState> {
+  try {
+    const raw = localStorage.getItem(STORAGE.ui);
+    return raw ? (JSON.parse(raw) as Partial<UiState>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const MAX_IMAGE_SIDE = 1400;
+
+/** Downscale large pictures and re-encode them so they fit comfortably in localStorage. */
+function compressImage(img: HTMLImageElement, original: string): string {
+  const scale = Math.min(1, MAX_IMAGE_SIDE / Math.max(img.width, img.height));
+  if (scale === 1 && original.length < 400_000) return original;
+  const canvas = document.createElement('canvas');
+  canvas.width = Math.max(1, Math.round(img.width * scale));
+  canvas.height = Math.max(1, Math.round(img.height * scale));
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return original;
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  const webp = canvas.toDataURL('image/webp', 0.85);
+  const result = webp.startsWith('data:image/webp') ? webp : canvas.toDataURL('image/jpeg', 0.85);
+  return result.length < original.length ? result : original;
+}
+
 const LOGO_SRC = './assets/aistudio/logostarrysea2_20261029183244_61849baf.png';
 
 const DEFAULT_STYLE: CustomStyle = {
@@ -56,7 +142,7 @@ const DEFAULT_STYLE: CustomStyle = {
   bgMode: 'solid',
 };
 
-const INITIAL_NOTE = `Chào mừng đến với Notes Stary Sea ✨
+const INITIAL_NOTE = `Chào mừng đến với Starry Sea Notes ✨
 ☐ Nhấn vào ô vuông bất kỳ để đánh dấu hoàn thành
 ☐ Chuột phải vào ghi chú để mở menu tùy chọn
 ☐ Nhấn Ctrl + M để thêm ô đánh dấu
@@ -116,14 +202,16 @@ const SUBMENU_ITEM_CLS =
   'w-full text-left px-3.5 py-2 hover:bg-white/10 hover:text-white flex items-center gap-2 cursor-pointer';
 
 export default function App() {
+  const initialUi = useMemo(loadUiState, []);
+
   const [noteText, setNoteText] = useState<string>(() => {
-    const saved = localStorage.getItem('stary_sea_note_data');
+    const saved = localStorage.getItem(STORAGE.note);
     return saved !== null ? saved : INITIAL_NOTE;
   });
 
   const [images, setImages] = useState<InsertedImage[]>(() => {
     try {
-      const saved = localStorage.getItem('stary_sea_note_images');
+      const saved = localStorage.getItem(STORAGE.images);
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
@@ -132,7 +220,7 @@ export default function App() {
 
   const [archives, setArchives] = useState<string[]>(() => {
     try {
-      const saved = localStorage.getItem('stary_sea_note_archive');
+      const saved = localStorage.getItem(STORAGE.archive);
       return saved ? JSON.parse(saved) : [];
     } catch {
       return [];
@@ -140,36 +228,28 @@ export default function App() {
   });
 
   const [writingMode, setWritingMode] = useState<boolean>(false);
-  const [pinned, setPinned] = useState<boolean>(true);
+  const [pinned, setPinned] = useState<boolean>(initialUi.pinned ?? true);
   const [isVisible, setIsVisible] = useState<boolean>(true);
-  const [customStyle, setCustomStyle] = useState<CustomStyle>(DEFAULT_STYLE);
+  const [customStyle, setCustomStyle] = useState<CustomStyle>(() => ({
+    ...DEFAULT_STYLE,
+    ...(initialUi.customStyle || {}),
+  }));
   const [startupEnabled, setStartupEnabled] = useState<boolean>(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
-  const [pos, setPos] = useState<{ x: number; y: number }>(() => ({
-    x:
-      typeof window !== 'undefined' && window.innerWidth > 420
-        ? Math.max(20, window.innerWidth - 360)
-        : 20,
-    y: 28,
-  }));
-  const [size, setSize] = useState<{ width: number; height: number }>({
-    width: 340,
-    height: 380,
-  });
-
-  // Keep note window within visible viewport when browser/preview pane resizes
-  useEffect(() => {
-    const clampToViewport = () => {
-      setPos((prev) => ({
-        x: Math.max(12, Math.min(prev.x, Math.max(12, window.innerWidth - size.width - 16))),
-        y: Math.max(12, Math.min(prev.y, Math.max(12, window.innerHeight - size.height - 16))),
-      }));
-    };
-    clampToViewport();
-    window.addEventListener('resize', clampToViewport);
-    return () => window.removeEventListener('resize', clampToViewport);
-  }, [size.width, size.height]);
+  const [pos, setPos] = useState<{ x: number; y: number }>(
+    () =>
+      initialUi.pos || {
+        x:
+          typeof window !== 'undefined' && window.innerWidth > 420
+            ? Math.max(20, window.innerWidth - 360)
+            : 20,
+        y: 28,
+      }
+  );
+  const [size, setSize] = useState<{ width: number; height: number }>(
+    () => initialUi.size || { width: 340, height: 380 }
+  );
 
   const dragRef = useRef<{ active: boolean; offsetX: number; offsetY: number }>({
     active: false,
@@ -244,17 +324,123 @@ export default function App() {
   }, []);
 
   const saveNotes = useCallback(
-    (textToSave = noteText, imgsToSave = images) => {
-      localStorage.setItem('stary_sea_note_data', textToSave);
-      localStorage.setItem('stary_sea_note_images', JSON.stringify(imgsToSave));
+    (textToSave = noteText, imgsToSave = images): boolean => {
+      const okText = safeSetItem(STORAGE.note, textToSave);
+      const okImgs = safeSetItem(STORAGE.images, JSON.stringify(imgsToSave));
+      if (!okText || !okImgs) {
+        notify('Bộ nhớ đầy — không lưu được, hãy xóa bớt ảnh');
+        return false;
+      }
+      return true;
     },
-    [noteText, images]
+    [noteText, images, notify]
+  );
+
+  // Latest values for handlers that run outside React's render cycle (unload, timers).
+  const latestRef = useRef({ noteText, images });
+  latestRef.current = { noteText, images };
+
+  // Autosave: write shortly after every change, and flush when the window is closing.
+  useEffect(() => {
+    const timer = window.setTimeout(() => saveNotes(noteText, images), 600);
+    return () => window.clearTimeout(timer);
+  }, [noteText, images, saveNotes]);
+
+  useEffect(() => {
+    const flush = () => {
+      safeSetItem(STORAGE.note, latestRef.current.noteText);
+      safeSetItem(STORAGE.images, JSON.stringify(latestRef.current.images));
+    };
+    window.addEventListener('beforeunload', flush);
+    window.addEventListener('pagehide', flush);
+    return () => {
+      window.removeEventListener('beforeunload', flush);
+      window.removeEventListener('pagehide', flush);
+    };
+  }, []);
+
+  // Remember appearance, pin state, position and size of the note.
+  useEffect(() => {
+    const ui: UiState = { customStyle, pinned, pos, size };
+    const timer = window.setTimeout(() => safeSetItem(STORAGE.ui, JSON.stringify(ui)), 300);
+    return () => window.clearTimeout(timer);
+  }, [customStyle, pinned, pos, size]);
+
+  const [viewport, setViewport] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+  useEffect(() => {
+    const onResize = () => setViewport({ width: window.innerWidth, height: window.innerHeight });
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  // Actual note size: the whole window on desktop (minus the 10px frame), the widget size in a browser.
+  const noteWidth = IS_DESKTOP ? viewport.width - 20 : size.width;
+  const noteHeight = IS_DESKTOP ? viewport.height - 20 : size.height;
+
+  // Browser only: keep the floating note inside the visible page.
+  useEffect(() => {
+    if (IS_DESKTOP) return;
+    setPos((prev) => ({
+      x: Math.max(12, Math.min(prev.x, Math.max(12, viewport.width - size.width - 16))),
+      y: Math.max(12, Math.min(prev.y, Math.max(12, viewport.height - size.height - 16))),
+    }));
+  }, [viewport, size.width, size.height]);
+
+  // Real "always on top" when running as the desktop app.
+  useEffect(() => {
+    bridge?.setAlwaysOnTop(pinned);
+  }, [pinned]);
+
+  // Read the real "start with Windows" state from the system.
+  useEffect(() => {
+    bridge
+      ?.getStartup()
+      .then(setStartupEnabled)
+      .catch(() => {});
+  }, []);
+
+  const toggleStartup = useCallback(() => {
+    if (!bridge) {
+      notify('Chỉ dùng được trong bản desktop (.exe)');
+      return;
+    }
+    const want = !startupEnabled;
+    bridge
+      .setStartup(want)
+      .then((actual) => {
+        setStartupEnabled(actual);
+        notify(
+          actual === want
+            ? actual
+              ? 'Đã bật khởi động cùng hệ thống'
+              : 'Đã tắt khởi động cùng hệ thống'
+            : 'Không thay đổi được cài đặt khởi động'
+        );
+      })
+      .catch(() => notify('Không thay đổi được cài đặt khởi động'));
+  }, [startupEnabled, notify]);
+
+  /** Save, then hide: the real window goes to the system tray on desktop. */
+  const saveAndHide = useCallback(
+    (message: string) => {
+      saveNotes(noteText, images);
+      setWritingMode(false);
+      if (bridge) {
+        bridge.hideWindow();
+      } else {
+        setIsVisible(false);
+        notify(message);
+      }
+    },
+    [noteText, images, saveNotes, notify]
   );
 
   const saveAndExitWriting = useCallback(() => {
-    saveNotes(noteText, images);
+    if (saveNotes(noteText, images)) notify('Đã lưu ghi chú');
     setWritingMode(false);
-    notify('Đã lưu ghi chú');
   }, [noteText, images, saveNotes, notify]);
 
   const restoreArchiveToNote = (text: string) => {
@@ -266,28 +452,52 @@ export default function App() {
     notify('Đã lấy nội dung ra ghi chú');
   };
 
+  // Caret position to apply once the textarea is mounted / updated.
+  const pendingCaretRef = useRef<number | null>(null);
+
   const insertCheckbox = useCallback(() => {
-    if (!writingMode) {
-      setWritingMode(true);
-    }
-    const ta = textareaRef.current;
+    const ta = writingMode ? textareaRef.current : null;
     if (ta) {
       const start = ta.selectionStart ?? noteText.length;
       const end = ta.selectionEnd ?? noteText.length;
-      const next = noteText.slice(0, start) + '☐ ' + noteText.slice(end);
-      setNoteText(next);
-      setTimeout(() => {
-        ta.focus();
-        ta.setSelectionRange(start + 2, start + 2);
-      }, 10);
+      setNoteText(noteText.slice(0, start) + '☐ ' + noteText.slice(end));
+      pendingCaretRef.current = start + 2;
     } else {
-      setNoteText((prev) => (prev ? prev + '\n☐ ' : '☐ '));
+      // From read-only mode: add a new checkbox line at the end and start typing there.
+      const next = noteText ? noteText + '\n☐ ' : '☐ ';
+      setNoteText(next);
+      pendingCaretRef.current = next.length;
+      setWritingMode(true);
     }
   }, [writingMode, noteText]);
+
+  useEffect(() => {
+    const caret = pendingCaretRef.current;
+    const ta = textareaRef.current;
+    if (caret === null || !ta) return;
+    pendingCaretRef.current = null;
+    ta.focus();
+    ta.setSelectionRange(caret, caret);
+  }, [noteText, writingMode]);
 
   // Global mouse move / up for dragging & 8-way resizing
   useEffect(() => {
     const handleMouseMove = (e: MouseEvent) => {
+      if (bridge) {
+        if (dragRef.current.active) {
+          bridge.windowDragMove(
+            e.screenX - dragRef.current.offsetX,
+            e.screenY - dragRef.current.offsetY
+          );
+        } else if (resizeRef.current.active && resizeRef.current.edge) {
+          bridge.windowResizeMove(
+            resizeRef.current.edge,
+            e.screenX - resizeRef.current.startX,
+            e.screenY - resizeRef.current.startY
+          );
+        }
+        return;
+      }
       if (dragRef.current.active) {
         const nextX = Math.max(
           0,
@@ -362,15 +572,10 @@ export default function App() {
       const key = e.key.toLowerCase();
       if (key === 's') {
         e.preventDefault();
-        saveNotes(noteText, images);
-        setWritingMode(false);
-        notify('Đã lưu ghi chú');
+        saveAndExitWriting();
       } else if (key === 'w') {
         e.preventDefault();
-        saveNotes(noteText, images);
-        setWritingMode(false);
-        setIsVisible(false);
-        notify('Đã lưu & thu nhỏ cửa sổ');
+        saveAndHide('Đã lưu & thu nhỏ cửa sổ');
       } else if (key === 'n') {
         e.preventDefault();
         setNoteText('');
@@ -382,11 +587,9 @@ export default function App() {
         insertCheckbox();
       } else if (key === 't') {
         e.preventDefault();
-        setCustomStyle((prev) => ({
-          ...prev,
-          bgMode: prev.bgMode === 'translucent' ? 'solid' : 'translucent',
-        }));
-        notify('Đã bật chế độ nền mờ');
+        const nextMode = customStyle.bgMode === 'translucent' ? 'solid' : 'translucent';
+        setCustomStyle((prev) => ({ ...prev, bgMode: nextMode }));
+        notify(nextMode === 'translucent' ? 'Đã bật chế độ nền mờ' : 'Đã tắt chế độ nền mờ');
       } else if (key === 'r') {
         e.preventDefault();
         setCustomStyle((prev) => ({ ...prev, bgMode: 'transparent' }));
@@ -399,7 +602,16 @@ export default function App() {
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [noteText, images, saveNotes, notify, insertCheckbox]);
+  }, [saveAndExitWriting, saveAndHide, notify, insertCheckbox, customStyle.bgMode]);
+
+  // Actions coming from the real system tray menu.
+  useEffect(() => {
+    if (!bridge) return;
+    return bridge.onTrayAction((action) => {
+      if (action === 'help') setShowHelpModal(true);
+      else if (action === 'magic') triggerMagicCircle();
+    });
+  }, [triggerMagicCircle]);
 
   // Close menus on outside click
   useEffect(() => {
@@ -414,6 +626,12 @@ export default function App() {
   const startDrag = (e: React.MouseEvent) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    if (bridge) {
+      e.preventDefault();
+      bridge.windowDragStart();
+      dragRef.current = { active: true, offsetX: e.screenX, offsetY: e.screenY };
+      return;
+    }
     dragRef.current = {
       active: true,
       offsetX: e.clientX - pos.x,
@@ -424,6 +642,18 @@ export default function App() {
   const startResize = (e: React.MouseEvent, edge: ResizeDirection) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    if (bridge) {
+      e.preventDefault();
+      bridge.windowDragStart();
+      resizeRef.current = {
+        ...resizeRef.current,
+        active: true,
+        edge,
+        startX: e.screenX,
+        startY: e.screenY,
+      };
+      return;
+    }
     resizeRef.current = {
       active: true,
       edge,
@@ -458,7 +688,10 @@ export default function App() {
     }
     const nextArchives = [...archives, trimmed];
     setArchives(nextArchives);
-    localStorage.setItem('stary_sea_note_archive', JSON.stringify(nextArchives));
+    if (!safeSetItem(STORAGE.archive, JSON.stringify(nextArchives))) {
+      notify('Bộ nhớ đầy — không lưu trữ được');
+      return;
+    }
     setNoteText('');
     setImages([]);
     saveNotes('', []);
@@ -468,7 +701,7 @@ export default function App() {
   const deleteArchiveItem = (indexToDelete: number) => {
     const next = archives.filter((_, idx) => idx !== indexToDelete);
     setArchives(next);
-    localStorage.setItem('stary_sea_note_archive', JSON.stringify(next));
+    safeSetItem(STORAGE.archive, JSON.stringify(next));
     setArchiveMenu(null);
     notify('Đã xóa mục lưu trữ');
   };
@@ -480,8 +713,16 @@ export default function App() {
     a.href = url;
     a.download = `note_archive_${idx + 1}.txt`;
     a.click();
-    URL.revokeObjectURL(url);
+    // Revoking immediately can cancel the download before it starts.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     notify('Đã tải xuống file .txt');
+  };
+
+  const copyText = (text: string, okMessage: string) => {
+    navigator.clipboard
+      .writeText(text)
+      .then(() => notify(okMessage))
+      .catch(() => notify('Không sao chép được'));
   };
 
   const handleInsertImage = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -492,19 +733,20 @@ export default function App() {
       const dataUrl = reader.result as string;
       const img = new Image();
       img.onload = () => {
-        const maxW = size.width - 60;
-        const maxH = size.height - 80;
+        const maxW = noteWidth - 60;
+        const maxH = noteHeight - 80;
         const scale = Math.min(1, maxW / img.width, maxH / img.height);
         const newImg: InsertedImage = {
           id: `${Date.now()}`,
-          src: dataUrl,
+          src: compressImage(img, dataUrl),
           width: Math.round(img.width * scale),
           height: Math.round(img.height * scale),
         };
         const nextImgs = [...images, newImg];
-        setImages(nextImgs);
-        saveNotes(noteText, nextImgs);
-        notify('Đã chèn hình ảnh');
+        if (saveNotes(noteText, nextImgs)) {
+          setImages(nextImgs);
+          notify('Đã chèn hình ảnh');
+        }
       };
       img.src = dataUrl;
     };
@@ -531,16 +773,20 @@ export default function App() {
         </div>
       )}
 
-      {/* Main Sticky Note Window (The core application window) */}
+      {/* Main Sticky Note Widget */}
       {isVisible && (
         <div
-          style={{
-            left: pos.x,
-            top: pos.y,
-            width: size.width,
-            height: size.height,
-            zIndex: pinned ? 30 : 20,
-          }}
+          style={
+            IS_DESKTOP
+              ? { left: 0, top: 0, width: '100%', height: '100%', zIndex: 30 }
+              : {
+                  left: pos.x,
+                  top: pos.y,
+                  width: size.width,
+                  height: size.height,
+                  zIndex: pinned ? 30 : 20,
+                }
+          }
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) {
               startDrag(e);
@@ -550,8 +796,8 @@ export default function App() {
             e.preventDefault();
             e.stopPropagation();
             setContextMenu({
-              x: Math.min(e.clientX, window.innerWidth - 220),
-              y: Math.min(e.clientY, window.innerHeight - 380),
+              x: Math.max(4, Math.min(e.clientX, window.innerWidth - 216)),
+              y: Math.max(4, Math.min(e.clientY, window.innerHeight - CONTEXT_MENU_HEIGHT)),
             });
           }}
           className="absolute p-[10px] transition-shadow"
@@ -568,9 +814,9 @@ export default function App() {
               fontFamily: customStyle.fontFamily,
               fontSize: `${customStyle.fontSize}px`,
               borderRadius: '15px',
-              cursor: 'url("./butchi.png") 8 8, text',
+              cursor: 'url("./butchi-cursor.png") 4 4, text',
             }}
-            className={`w-full h-full relative overflow-hidden shadow-2xl flex flex-col justify-center items-center py-[14px] pl-[15px] pr-0 ${
+            className={`w-full h-full relative overflow-hidden ${NOTE_SHADOW} flex flex-col justify-center items-center py-[14px] pl-[15px] pr-0 ${
               customStyle.bgMode === 'transparent'
                 ? 'border border-dashed border-white/25'
                 : customStyle.bgMode === 'translucent'
@@ -578,7 +824,7 @@ export default function App() {
                 : 'border border-white/10'
             }`}
           >
-            {/* Faded background watermark */}
+            {/* Faded background watermark (top-right 1/4 quadrant visible at bottom-left corner) */}
             {customStyle.bgMode !== 'transparent' && (
               <img
                 src={LOGO_SRC}
@@ -621,7 +867,7 @@ export default function App() {
                     color: customStyle.textColor,
                     fontFamily: customStyle.fontFamily,
                     fontSize: `${customStyle.fontSize}px`,
-                    cursor: 'url("./butchi.png") 8 8, text',
+                    cursor: 'url("./butchi-cursor.png") 4 4, text',
                   }}
                   className="w-full h-full bg-transparent resize-none focus:outline-none leading-relaxed select-text"
                 />
@@ -661,7 +907,7 @@ export default function App() {
                       <img
                         src={img.src}
                         alt="Inserted note attachment"
-                        style={{ width: Math.min(img.width, size.width - 60) }}
+                        style={{ width: Math.min(img.width, noteWidth - 60) }}
                         className="rounded-lg border border-white/20 object-contain"
                       />
                       {writingMode && (
@@ -708,9 +954,9 @@ export default function App() {
       {/* Right-Click Context Menu */}
       {contextMenu && (
         <div
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          style={{ left: contextMenu.x, top: contextMenu.y, maxHeight: 'calc(100vh - 8px)' }}
           onClick={(e) => e.stopPropagation()}
-          className="fixed z-50 min-w-[210px] bg-[#292c45]/95 backdrop-blur-md border border-white/10 text-[#b0b8d4] text-sm shadow-2xl rounded-xl py-1.5"
+          className="fixed z-50 overflow-y-auto min-w-[210px] bg-[#292c45]/95 backdrop-blur-md border border-white/10 text-[#b0b8d4] text-sm shadow-2xl rounded-xl py-1.5"
         >
           {/* 1. Viết ghi chú / Khóa ghi chú */}
           <button
@@ -752,34 +998,45 @@ export default function App() {
 
           {/* 4. Định dạng văn bản (Submenu) */}
           {(() => {
-            const openSubLeft =
-              typeof window !== 'undefined' && contextMenu.x + 430 > window.innerWidth;
-            const openSubUp =
-              typeof window !== 'undefined' && contextMenu.y + 390 > window.innerHeight;
+            // No room for a side flyout (small note window): expand the submenu inline instead.
+            const inlineSub = viewport.width < 640;
+            const openSubLeft = contextMenu.x + 430 > viewport.width;
+            const openSubUp = contextMenu.y + 390 > viewport.height;
+            const setSub = (show: boolean) =>
+              setContextMenu((prev) => (prev ? { ...prev, showFormatSub: show } : null));
             return (
               <div
-                onMouseEnter={() =>
-                  setContextMenu((prev) => (prev ? { ...prev, showFormatSub: true } : null))
-                }
-                onMouseLeave={() =>
-                  setContextMenu((prev) => (prev ? { ...prev, showFormatSub: false } : null))
-                }
+                onMouseEnter={inlineSub ? undefined : () => setSub(true)}
+                onMouseLeave={inlineSub ? undefined : () => setSub(false)}
                 className="relative"
               >
-                <button className="w-full text-left px-3.5 py-2 hover:bg-white/10 hover:text-white flex items-center justify-between cursor-pointer">
+                <button
+                  onClick={inlineSub ? () => setSub(!contextMenu.showFormatSub) : undefined}
+                  className="w-full text-left px-3.5 py-2 hover:bg-white/10 hover:text-white flex items-center justify-between cursor-pointer"
+                >
                   <span className="flex items-center gap-2.5">
                     <Type className="w-4 h-4" /> Định dạng văn bản
                   </span>
-                  <span>{openSubLeft ? '◂' : '▸'}</span>
+                  <span>{inlineSub ? (contextMenu.showFormatSub ? '▾' : '▸') : openSubLeft ? '◂' : '▸'}</span>
                 </button>
 
                 {contextMenu.showFormatSub && (
                   <div
-                    className={`absolute z-50 ${
-                      openSubLeft ? 'right-full pr-1.5' : 'left-full pl-1.5'
-                    } ${openSubUp ? 'bottom-0' : 'top-0'}`}
+                    className={
+                      inlineSub
+                        ? 'pl-3'
+                        : `absolute z-50 ${openSubLeft ? 'right-full pr-1.5' : 'left-full pl-1.5'} ${
+                            openSubUp ? 'bottom-0' : 'top-0'
+                          }`
+                    }
                   >
-                    <div className="min-w-[205px] bg-[#292c45]/95 backdrop-blur-md border border-white/10 text-[#b0b8d4] text-sm shadow-2xl rounded-xl py-1.5">
+                    <div
+                      className={
+                        inlineSub
+                          ? 'border-l border-white/10 text-[#b0b8d4] text-sm'
+                          : 'min-w-[205px] bg-[#292c45]/95 backdrop-blur-md border border-white/10 text-[#b0b8d4] text-sm shadow-2xl rounded-xl py-1.5'
+                      }
+                    >
                       <button
                         onClick={() => {
                           setShowFontModal(true);
@@ -859,12 +1116,7 @@ export default function App() {
           {/* 6. Khởi động cùng máy */}
           <button
             onClick={() => {
-              setStartupEnabled(!startupEnabled);
-              notify(
-                startupEnabled
-                  ? 'Đã tắt khởi động cùng hệ thống'
-                  : 'Đã bật khởi động cùng hệ thống'
-              );
+              toggleStartup();
               setContextMenu(null);
             }}
             className={MENU_ITEM_CLS}
@@ -922,10 +1174,8 @@ export default function App() {
           {/* 11. Thoát */}
           <button
             onClick={() => {
-              saveNotes(noteText, images);
-              setIsVisible(false);
               setContextMenu(null);
-              notify('Đã ẩn cửa sổ ghi chú');
+              saveAndHide('Đã ẩn cửa sổ ghi chú');
             }}
             className="w-full text-left px-3.5 py-2 hover:bg-white/10 flex items-center justify-between text-red-300 cursor-pointer"
           >
@@ -937,11 +1187,21 @@ export default function App() {
         </div>
       )}
 
+      {/* Browser only: bring the hidden note back (the desktop app uses the real tray icon). */}
+      {!IS_DESKTOP && !isVisible && (
+        <button
+          onClick={() => setIsVisible(true)}
+          className="fixed bottom-4 right-5 z-40 bg-[#292c45]/90 hover:bg-[#343857] text-[#b0b8d4] hover:text-white text-xs px-3 py-2 rounded-xl shadow-lg border border-white/10 cursor-pointer"
+        >
+          Hiện lại cửa sổ ghi chú
+        </button>
+      )}
+
       {/* Shortcuts Dialog */}
       {showHelpModal && (
         <div
           onClick={() => setShowHelpModal(false)}
-          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          className={`fixed ${OVERLAY_POS} z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-3`}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -952,7 +1212,7 @@ export default function App() {
               backgroundSize: '220px 220px',
               backgroundPosition: 'left -110px bottom -110px',
             }}
-            className="w-full max-w-md rounded-2xl p-5 text-[#b0b8d4] shadow-2xl border border-white/10"
+            className="w-full max-w-md max-h-full overflow-y-auto rounded-2xl p-5 text-[#b0b8d4] shadow-2xl border border-white/10"
           >
             <div className="flex items-center justify-between mb-3">
               <h2 className="text-lg font-semibold text-white">Phím tắt</h2>
@@ -1015,6 +1275,12 @@ export default function App() {
           </div>
 
           {/* Master Magic Circle Container */}
+          <div
+            className="shrink-0"
+            style={{
+              transform: `scale(${Math.min(1, (Math.min(viewport.width, viewport.height) - 16) / 480)})`,
+            }}
+          >
           <div className="animate-magic-master relative w-[480px] h-[480px] flex items-center justify-center">
             <svg width="0" height="0" className="absolute">
               <defs>
@@ -1263,6 +1529,7 @@ export default function App() {
               </svg>
             </div>
           </div>
+          </div>
         </div>
       )}
 
@@ -1273,14 +1540,14 @@ export default function App() {
             setShowArchiveModal(false);
             setArchiveMenu(null);
           }}
-          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4"
+          className={`fixed ${OVERLAY_POS} z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3`}
         >
           <div
             onClick={(e) => {
               e.stopPropagation();
               setArchiveMenu(null);
             }}
-            className="w-full max-w-lg max-h-[80vh] flex flex-col bg-[#292c45] text-[#b0b8d4] rounded-2xl p-5 shadow-2xl border border-white/10"
+            className="w-full max-w-lg max-h-full flex flex-col bg-[#292c45] text-[#b0b8d4] rounded-2xl p-5 shadow-2xl border border-white/10"
           >
             <div className="flex items-center justify-between mb-3">
               <h2 className="text-lg font-semibold text-white">Ghi chú đã lưu trữ</h2>
@@ -1304,7 +1571,11 @@ export default function App() {
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      setArchiveMenu({ x: e.clientX, y: e.clientY, index: idx });
+                      setArchiveMenu({
+                        x: Math.max(4, Math.min(e.clientX, window.innerWidth - 206)),
+                        y: Math.max(4, Math.min(e.clientY, window.innerHeight - 180)),
+                        index: idx,
+                      });
                     }}
                     className="bg-[#1e2136]/90 border border-white/10 rounded-xl p-3 flex flex-col gap-2"
                   >
@@ -1320,8 +1591,7 @@ export default function App() {
                       </button>
                       <button
                         onClick={() => {
-                          navigator.clipboard.writeText(item);
-                          notify('Đã sao chép vào bộ nhớ tạm');
+                          copyText(item, 'Đã sao chép vào bộ nhớ tạm');
                         }}
                         className="flex items-center gap-1 px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-white cursor-pointer"
                       >
@@ -1361,21 +1631,18 @@ export default function App() {
               </button>
               <button
                 onClick={() => {
-                  navigator.clipboard.writeText(archives[archiveMenu.index] || '');
+                  copyText(archives[archiveMenu.index] || '', 'Đã sao chép toàn bộ văn bản');
                   setArchiveMenu(null);
-                  notify('Đã sao chép toàn bộ văn bản');
                 }}
                 className="w-full text-left px-3.5 py-2 hover:bg-white/10 hover:text-white flex items-center justify-between cursor-pointer"
               >
                 <span>Sao chép tất cả</span>
-                <span className="text-xs opacity-70">Ctrl+Shift+C</span>
               </button>
               <button
                 onClick={() => deleteArchiveItem(archiveMenu.index)}
                 className="w-full text-left px-3.5 py-2 hover:bg-white/10 hover:text-white flex items-center justify-between cursor-pointer"
               >
                 <span>Xóa mục lưu trữ này</span>
-                <span className="text-xs opacity-70">Del</span>
               </button>
               <button
                 onClick={() => {
@@ -1385,7 +1652,6 @@ export default function App() {
                 className="w-full text-left px-3.5 py-2 hover:bg-white/10 hover:text-white flex items-center justify-between cursor-pointer"
               >
                 <span>Xuất ra file...</span>
-                <span className="text-xs opacity-70">Ctrl+E</span>
               </button>
             </div>
           )}
@@ -1396,7 +1662,7 @@ export default function App() {
       {showFontModal && (
         <div
           onClick={() => setShowFontModal(false)}
-          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          className={`fixed ${OVERLAY_POS} z-50 bg-black/50 flex items-center justify-center p-4`}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1407,7 +1673,7 @@ export default function App() {
               backgroundSize: '200px 200px',
               backgroundPosition: 'left -100px bottom -100px',
             }}
-            className="w-full max-w-sm rounded-2xl p-5 text-[#b0b8d4] shadow-2xl border border-white/10 flex flex-col gap-4"
+            className="w-full max-w-sm max-h-full overflow-y-auto rounded-2xl p-5 text-[#b0b8d4] shadow-2xl border border-white/10 flex flex-col gap-4"
           >
             <div className="flex items-center justify-between">
               <h2 className="text-base font-semibold text-white">Định dạng văn bản</h2>
@@ -1474,7 +1740,7 @@ export default function App() {
       {showColorModal && (
         <div
           onClick={() => setShowColorModal(null)}
-          className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4"
+          className={`fixed ${OVERLAY_POS} z-50 bg-black/50 flex items-center justify-center p-4`}
         >
           <div
             onClick={(e) => e.stopPropagation()}
